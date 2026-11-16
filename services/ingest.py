@@ -8,14 +8,16 @@
 
 import hashlib
 import threading
+import uuid
 from contextlib import contextmanager
 
 from services.file_parser import download_file, parse_file, IMAGE_EXTENSIONS
 from services.chunker import chunk_text_with_offsets
-from services.topic_extractor import extract_topics, assign_topics_to_chunks
+from services.topic_extractor import extract_topics, assign_topic_objects_to_chunks, stable_topic_ids
 from services.embedder import embed_texts
 from services import vector_store
 from services.ocr import needs_ocr, ocr_pdf
+from services import rag_log
 import traceback
 
 # Below this, a document is "very little text": still indexed, but the app
@@ -75,7 +77,11 @@ def text_status(text: str) -> str:
     return "ok"
 
 
-def ingest(url: str) -> dict:
+def ingest(url: str, mode: str = "auto") -> dict:
+    """mode "auto": index once; a document whose stored chunks are incomplete
+    (an upload cut short) is indexed again. "rebuild": index again even when
+    complete — for documents stored before chunk offsets and topic ids were
+    kept, so topic ranges apply to them."""
     with _one_at_a_time(url):
         tmp_path, ext = download_file(url)
         content_hash = _sha256(tmp_path)
@@ -115,6 +121,7 @@ def ingest(url: str) -> dict:
                     ocr = {"failed": True}
         status = text_status(text)
         topics = extract_topics(tmp_path, topics_ext, text) if status != "no_text" else []
+        stable_topic_ids(topics)
         result = {
             "status": "ok",
             "text_status": status,
@@ -127,27 +134,43 @@ def ingest(url: str) -> dict:
             result["chunks_stored"] = 0
             return result
 
-        if vector_store.count_points(url) > 0:
-            result.update(chunks_stored=0, reused="url")
-            return result
-
-        if vector_store.copy_points_for_hash(content_hash, url) > 0:
-            result.update(chunks_stored=vector_store.count_points(url), reused="hash")
-            return result
-
         chunks_with_offsets = chunk_text_with_offsets(text)
         chunks = [c for c, _ in chunks_with_offsets]
-        chunk_topics = assign_topics_to_chunks(chunks_with_offsets, topics)
+        stored = vector_store.index_status(url, look_elsewhere=False)
+        # Complete: every chunk this text makes is stored (an old store has no
+        # count of its own, so the text says how many there should be).
+        complete = stored["complete"] and stored["chunks"] >= len(chunks)
+        if stored["points"] and complete and mode != "rebuild":
+            result.update(chunks_stored=0, reused="url", chunks_total=stored["chunks"], located=stored["located"])
+            return result
+        if stored["points"]:
+            rag_log.event("index_repair", url, reason="rebuild" if complete else "partial",
+                          stored=stored["chunks"], expected=len(chunks))
+
+        if not stored["points"] and vector_store.copy_points_for_hash(content_hash, url) > 0:
+            copied = vector_store.index_status(url, look_elsewhere=False)
+            if copied["complete"] and copied["chunks"] >= len(chunks):
+                result.update(chunks_stored=copied["chunks"], reused="hash", chunks_total=copied["chunks"], located=copied["located"])
+                return result
+            # A copy of an incomplete store: indexed afresh below instead.
+
+        chunk_topics = assign_topic_objects_to_chunks(chunks_with_offsets, topics)
         embeddings = embed_texts(chunks)
         is_image = ext in IMAGE_EXTENSIONS
+        # A new generation is stored in full before the old one is removed, so
+        # a document being repaired is never seen with nothing stored.
+        gen = uuid.uuid4().hex
         vector_store.store_chunks(
             chunks,
             embeddings,
             url,
-            topics=chunk_topics,
+            topics=[t.title if t else None for t in chunk_topics],
+            topic_ids=[t.id if t else None for t in chunk_topics],
             metadata={"file_type": "image", "page": 1} if is_image else None,
             offsets=[o for _, o in chunks_with_offsets],
             content_hash=content_hash,
+            index_gen=gen,
         )
-        result["chunks_stored"] = len(chunks)
+        vector_store.drop_other_generations(url, gen)
+        result.update(chunks_stored=len(chunks), chunks_total=len(chunks), located=True)
         return result

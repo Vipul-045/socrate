@@ -2,7 +2,9 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from services.embedder import embed_single
-from services.vector_store import search_similar, get_all_chunks, chunks_for_ranges
+from services.vector_store import search_similar, get_all_chunks, chunks_for_ranges, index_status, collection_health
+from services.errors import unavailable
+from services import rag_log
 from services.llm import ask_llm_stream
 
 router = APIRouter()
@@ -23,6 +25,9 @@ class ContextRange(BaseModel):
     start: int
     end: int
 
+class StatusRequest(BaseModel):
+    pdf_url: str
+
 class ContextRequest(BaseModel):
     pdf_url: str
     ranges: list[ContextRange] = []   # the selected topics' ranges; empty = whole document
@@ -38,7 +43,7 @@ def get_full_data(req: FullDataRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise unavailable(e, "full", req.pdf_url)
 
 # ── The material a quiz, deck or exam is written from ────────────
 # The selected topics' text (or the whole document's), spread evenly across
@@ -47,9 +52,12 @@ def get_full_data(req: FullDataRequest):
 def context(req: ContextRequest):
     try:
         budget = max(1000, min(req.max_chars, 200000))
-        return chunks_for_ranges(req.pdf_url, [(r.start, r.end) for r in req.ranges], budget)
+        out = chunks_for_ranges(req.pdf_url, [(r.start, r.end) for r in req.ranges], budget)
+        if not out["chunks"]:
+            rag_log.event("context_empty", req.pdf_url, ranges=len(req.ranges))
+        return out
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise unavailable(e, "context", req.pdf_url)
 
 
 # ── Endpoint 2: Semantic search only ──────────────────────────────
@@ -58,9 +66,30 @@ def search(req: SearchRequest):
     try:
         query_vector   = embed_single(req.query)
         context_chunks = search_similar(query_vector, req.pdf_url, top_k=max(1, min(req.top_k, 60)))
+        if not context_chunks:
+            # No score cut-off: an empty answer means nothing is stored for this URL.
+            rag_log.event("search_empty", req.pdf_url)
         return { "chunks": context_chunks }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise unavailable(e, "search", req.pdf_url)
+
+
+# ── What is stored for a document ─────────────────────────────────
+# Chunk counts only, never text: whether it is indexed, completely, here.
+@router.post("/index/status")
+def status(req: StatusRequest):
+    try:
+        return index_status(req.pdf_url)
+    except Exception as e:
+        raise unavailable(e, "status", req.pdf_url)
+
+
+@router.get("/health")
+def health():
+    try:
+        return {"ok": True, **collection_health()}
+    except Exception as e:
+        raise unavailable(e, "health")
 
 
 # ── Endpoint 3: LLM stream only ───────────────────────────────────

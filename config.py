@@ -39,6 +39,11 @@ elif not QDRANT_COLLECTION:
     raise RuntimeError("Refusing to start: QDRANT_COLLECTION is not set. Production's is socrate_docs; set it in the host's environment.")
 elif QDRANT_COLLECTION.endswith("_dev"):
     raise RuntimeError(f"Refusing to start: QDRANT_COLLECTION is {QDRANT_COLLECTION}, a development collection. Production's is socrate_docs.")
+# Outside development a collection that doesn't exist is never created: a
+# misnamed one (socrate_data for socrate_docs, 2026-11) was created empty, and
+# for a week every document indexed before it looked unindexed. Set
+# QDRANT_CREATE_COLLECTION=1 once, on purpose, to start a new one.
+QDRANT_CREATE_COLLECTION = IS_DEVELOPMENT or os.getenv("QDRANT_CREATE_COLLECTION") == "1"
 if IS_DEVELOPMENT and not is_local_url(QDRANT_URL):
     raise RuntimeError(f"Refusing to start in development: QDRANT_URL is {QDRANT_URL}, not this machine. Fix it in .env.development.")
 EMBEDDING_MODEL = "embed-english-v3.0"

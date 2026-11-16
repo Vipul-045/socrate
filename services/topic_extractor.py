@@ -95,17 +95,38 @@ def _extract_topics_pdf_toc(doc) -> list[Topic]:
     if not toc:
         return []
     page_offsets = _pdf_page_char_offsets(doc)
+    page_texts: dict[int, str] = {}
     topics = []
+    searched_from: dict[int, int] = {}  # per page: where the last heading found on it was
     for level, title, page in toc:
+        base = page_offsets.get(page, 0)
+        # Where the heading's own text is on its page, so two topics on one
+        # page don't share a start (and the first an empty range). Not found
+        # (a bookmark worded unlike the page): the page's start, as before.
+        if page not in page_texts and 1 <= page <= doc.page_count:
+            page_texts[page] = doc[page - 1].get_text()
+        at = _find_heading(page_texts.get(page, ""), title.strip(), searched_from.get(page, 0))
+        if at is not None:
+            searched_from[page] = at + 1
         topics.append(Topic(
             id=str(uuid.uuid4()),
             title=title.strip(),
             level=level,
             startPage=page,
-            char_start=page_offsets.get(page, 0),
+            char_start=base + (at if at is not None else searched_from.get(page, 0)),
         ))
     _fill_end_pages_and_offsets(topics, total_pages=doc.page_count)
     return topics
+
+
+def _find_heading(page_text: str, title: str, start: int) -> Optional[int]:
+    """Where `title` is written in `page_text` at or after `start`, ignoring
+    case and how its words are spaced or broken across lines; None if not."""
+    words = [re.escape(w) for w in title.split()]
+    if not words:
+        return None
+    m = re.compile(r"\s+".join(words), re.I).search(page_text, start)
+    return m.start() if m else None
 
 
 def _rawdict_span_text(span: dict) -> str:
@@ -608,17 +629,39 @@ def extract_topics(file_path: str, ext: str, text: str) -> list[Topic]:
     return topics
 
 
+def stable_topic_ids(topics: list[Topic]) -> None:
+    """Gives each topic an id made from what it is — its title, level and
+    where it starts — instead of a random one, so the same document indexed
+    again has the same topic ids, and a topic picked before a re-index still
+    finds its text. Repeats (the same heading at the same place) get a suffix."""
+    import hashlib
+    seen: Counter = Counter()
+    for t in topics:
+        key = f"{t.level}|{t.title.strip().lower()}|{t.char_start}"
+        seen[key] += 1
+        if seen[key] > 1:
+            key += f"|{seen[key]}"
+        t.id = "t" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:15]
+
+
 def assign_topics_to_chunks(
     chunks_with_offsets: list[tuple[str, int]], topics: list[Topic]
 ) -> list[Optional[str]]:
-    """Tags each chunk with the title of the topic it falls under.
+    """Tags each chunk with the title of the topic it falls under."""
+    return [t.title if t else None for t in assign_topic_objects_to_chunks(chunks_with_offsets, topics)]
+
+
+def assign_topic_objects_to_chunks(
+    chunks_with_offsets: list[tuple[str, int]], topics: list[Topic]
+) -> list[Optional[Topic]]:
+    """Each chunk's topic (the last one starting at or before it), or None.
 
     Runs in O((n + m) log m) via a single linear sweep over chunks sorted by
     offset against topics sorted by char_start, instead of the previous
     O(n * m) nested-loop scan.
     """
     n = len(chunks_with_offsets)
-    result: list[Optional[str]] = [None] * n
+    result: list[Optional[Topic]] = [None] * n
 
     located = sorted([t for t in topics if t.char_start is not None], key=lambda t: t.char_start)
     if not located:
@@ -627,17 +670,15 @@ def assign_topics_to_chunks(
     order = sorted(range(n), key=lambda i: chunks_with_offsets[i][1])
 
     topic_idx = 0
-    current_title: Optional[str] = None
-    current_end: Optional[int] = None
+    current: Optional[Topic] = None
     num_topics = len(located)
 
     for i in order:
         offset = chunks_with_offsets[i][1]
         while topic_idx < num_topics and located[topic_idx].char_start <= offset:
-            current_title = located[topic_idx].title
-            current_end = located[topic_idx].char_end
+            current = located[topic_idx]
             topic_idx += 1
-        if current_title is not None and (current_end is None or offset < current_end):
-            result[i] = current_title
+        if current is not None and (current.char_end is None or offset < current.char_end):
+            result[i] = current
 
     return result
