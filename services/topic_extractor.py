@@ -138,7 +138,12 @@ def _rawdict_span_text(span: dict) -> str:
 
 def _collect_pdf_lines(doc) -> list[dict]:
     """Flattens every non-empty line in the document into a metadata record,
-    in reading order, using rawdict for richer font/layout info."""
+    in reading order, with each span's font and size. Images are left out of
+    the page dictionaries: decoding them was 95% of the time (4.4 s of 4.6 s
+    for a 44-page NCERT chapter, 33 s for a 337-page book) and they hold no
+    text — the lines found are the same."""
+    import pymupdf
+    text_only = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
     page_offsets = _pdf_page_char_offsets(doc)
     lines = []
     line_index = 0
@@ -148,7 +153,7 @@ def _collect_pdf_lines(doc) -> list[dict]:
         page_height = page.rect.height
         cursor = 0
         prev_bottom = None
-        for block in page.get_text("rawdict").get("blocks", []):
+        for block in page.get_text("dict", flags=text_only).get("blocks", []):
             if block.get("type") != 0:
                 continue
             for line in block.get("lines", []):

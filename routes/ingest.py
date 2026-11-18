@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
-from services.ingest import ingest
+from services.ingest import ingest, outline
 from services.errors import is_service_error, unavailable
 from services import rag_log
 import traceback
@@ -38,3 +38,25 @@ def process_file(req: IngestRequest):
 @router.post("/topic")
 def topics_for_file(req: IngestRequest):
     return _ingest_or_http_error(req.pdf_url)
+
+
+# The document's topics without indexing it — no embedding, nothing stored —
+# so the app can show them while /process runs. A scan answers needs_ocr and
+# no topics: they come from /process, once its pages are read.
+@router.post("/outline")
+def outline_file(req: IngestRequest):
+    try:
+        return outline(req.pdf_url)
+    except ValueError as e:
+        raise HTTPException(status_code=415, detail=str(e))
+    except Exception as e:
+        traceback.print_exc()
+        rag_log.event("outline_failed", req.pdf_url, reason=f"{type(e).__name__}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# Answers at once and touches nothing: the app calls it when it opens, so a
+# host that sleeps when idle is awake by the time a document is uploaded.
+@router.get("/ping")
+def ping():
+    return {"ok": True}
