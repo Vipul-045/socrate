@@ -113,3 +113,23 @@ def test_routes(env):
     assert ok.status_code == 200 and ok.json()["topics"]
     bad = client.post("/outline", json={"pdf_url": "http://s3.local/b/u1/corrupt.pdf"})
     assert bad.status_code == 415 and "damaged" in bad.json()["detail"]
+
+
+def test_a_placeholder_bookmark_outline_falls_back_to_the_headings(tmp_path):
+    """NCERT's leph103.pdf carries one bookmark, "Untitled": the chapter's
+    headings on its pages are its topics, not that."""
+    import pymupdf
+    from services.topic_extractor import extract_topics
+    src = pymupdf.open(FIXTURE)
+    path = tmp_path / "untitled-outline.pdf"
+    src.set_toc([[1, "Untitled", 1]])
+    src.save(str(path))
+    from services.file_parser import parse_file
+    text = parse_file(str(path), ".pdf")
+    titles = [t.title for t in extract_topics(str(path), ".pdf", text)]
+    assert titles != ["Untitled"] and len(titles) >= 2
+    # A real outline is still used as it is.
+    src.set_toc([[1, "Part A", 1], [1, "Part B", 1]])
+    real = tmp_path / "outline.pdf"
+    src.save(str(real))
+    assert [t.title for t in extract_topics(str(real), ".pdf", parse_file(str(real), ".pdf"))] == ["Part A", "Part B"]

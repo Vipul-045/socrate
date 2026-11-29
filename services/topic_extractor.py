@@ -90,9 +90,16 @@ def _pdf_page_char_offsets(doc) -> dict[int, int]:
     return offsets
 
 
+_PLACEHOLDER_BOOKMARK = re.compile(r"^(untitled|bookmark|page)?\s*\d*$", re.I)
+
+
 def _extract_topics_pdf_toc(doc) -> list[Topic]:
     toc = doc.get_toc(simple=True)  # [[level, title, page], ...], 1-indexed pages
-    if not toc:
+    # Bookmarks that name nothing — none, one, or only "Untitled"/"Page 3"
+    # placeholders (an exporter's, e.g. NCERT's leph103.pdf: one "Untitled") —
+    # aren't an outline: the headings on the pages are found instead.
+    named = [t for t in toc if not _PLACEHOLDER_BOOKMARK.match(t[1].strip())]
+    if len(named) < 2:
         return []
     page_offsets = _pdf_page_char_offsets(doc)
     page_texts: dict[int, str] = {}
